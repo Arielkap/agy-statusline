@@ -19,7 +19,9 @@ import os
 import re
 import shutil
 import sys
+import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
 
 if sys.platform == "win32":
     for _stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -206,6 +208,47 @@ def fmt_time(sec: int) -> str:
     return f"{d}d{rem_h}h" if rem_h > 0 else f"{d}d"
 
 
+def _bucket_snapshot(bucket: dict, now_dt: datetime) -> dict:
+    rem = bucket.get("remaining_fraction")
+    reset_sec = bucket.get("reset_in_seconds")
+    reset_at_utc = None
+    if isinstance(reset_sec, (int, float)) and reset_sec > 0:
+        reset_at_utc = (now_dt + timedelta(seconds=int(reset_sec))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "remaining_fraction": float(rem) if rem is not None else None,
+        "reset_in_seconds": int(reset_sec) if isinstance(reset_sec, (int, float)) else 0,
+        "reset_at_utc": reset_at_utc,
+    }
+
+
+def persist_quota_cache(g_5h: dict, g_wk: dict, p_5h: dict, p_wk: dict) -> None:
+    """Atomically caches latest 5h/weekly quota telemetry for background tools."""
+    if os.environ.get("AGY_STATUSLINE_NO_CACHE") == "1":
+        return
+    try:
+        cache_dir = os.path.expanduser("~/.gemini")
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_path = os.path.join(cache_dir, "agy_quota_cache.json")
+        now_dt = datetime.now(timezone.utc)
+        payload = {
+            "updated_at_utc": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "updated_epoch": int(time.time()),
+            "source": "statusline",
+            "buckets": {
+                "gemini-5h": _bucket_snapshot(g_5h, now_dt),
+                "gemini-weekly": _bucket_snapshot(g_wk, now_dt),
+                "3p-5h": _bucket_snapshot(p_5h, now_dt),
+                "3p-weekly": _bucket_snapshot(p_wk, now_dt),
+            },
+        }
+        tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        pass
+
+
 def main():
     th = pick_theme()
     dim, frame = th["dim"], th["frame"]
@@ -311,6 +354,8 @@ def main():
                     p_5h = v
                 elif "week" in kl and not p_wk:
                     p_wk = v
+
+    persist_quota_cache(g_5h, g_wk, p_5h, p_wk)
 
     def render_bucket(
         name: str,
