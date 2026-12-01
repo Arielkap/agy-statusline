@@ -159,7 +159,7 @@ In `%USERPROFILE%\.gemini\antigravity-cli\settings.json` (ensure `%USERPROFILE%\
 You can test the statusline anytime by piping mock telemetry JSON into stdin:
 
 ```bash
-echo '{"terminal_width": 140, "model": {"id": "gemini-4-argon-medium", "display_name": "Gemini 4 Argon (Medium)"}, "context_window": {"total_input_tokens": 125000, "total_output_tokens": 25000, "context_window_size": 1048576, "used_percentage": 14.3}, "quota": {"gemini-5h": {"remaining_fraction": 0.9499, "reset_in_seconds": 0}, "gemini-weekly": {"remaining_fraction": 0.9825, "reset_in_seconds": 602580}, "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 18000}, "3p-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": 259200}}}' | python3 agy_statusline.py
+echo '{"terminal_width": 140, "model": {"id": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)"}, "context_window": {"total_input_tokens": 125000, "total_output_tokens": 25000, "context_window_size": 1048576, "used_percentage": 14.3}, "quota": {"gemini-5h": {"remaining_fraction": 0.9499, "reset_in_seconds": 0}, "gemini-weekly": {"remaining_fraction": 0.9825, "reset_in_seconds": 602580}, "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 18000}, "3p-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": 259200}}}' | python3 agy_statusline.py
 ```
 
 ---
