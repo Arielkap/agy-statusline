@@ -246,9 +246,11 @@ def _update_5h_history(raw_hist: list, bucket: dict, now_ts: int) -> tuple[list,
         # Quota reset detected; start a fresh cycle curve.
         hist = []
 
-    if not hist or abs(rem_f - hist[-1]["f"]) >= 0.005 or (now_ts - hist[-1]["t"]) >= 300:
+    if not hist or abs(rem_f - hist[-1]["f"]) >= 0.01 or (now_ts - hist[-1]["t"]) >= 300:
         hist.append({"t": now_ts, "f": round(rem_f, 4)})
-    hist = hist[-MAX_HISTORY_POINTS:]
+    if len(hist) > MAX_HISTORY_POINTS:
+        # Preserve the cycle baseline point so rapid updates never evict the >=10m reference.
+        hist = [hist[0], *hist[-(MAX_HISTORY_POINTS - 1):]]
 
     burn: dict = {}
     for ref in hist:
