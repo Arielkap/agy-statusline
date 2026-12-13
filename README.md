@@ -14,8 +14,12 @@ Renders real-time session context token usage, 5-hour rolling quotas, and weekly
 
 ## 📸 Preview
 
+![AGY Pulse Preview](docs/preview.png)
+
+![AGY Pulse Adaptive Thresholds](docs/adaptive_colors.png)
+
 ```text
-◈ 60k/1.0M ▰▰▰▰▰▰▰▱ 5.7% used ▕ ◆ ☄ Argon 4 5h ▰▰▰▰▰▰ 95% • Wk ▰▰▰▰▰▰ 98% (6d23h) ▕ ❖ Claude 5h ▰▰▰▰▰▰ 100% (5h) • Wk ▰▱▱▱▱▱ 12% (3d)
+◈ 60k/1.0M ▰▰▰▰▰▰▰▱ 5.7% used ▕ ◆ ☄ Argon 4 5h ▰▰▰▰▰▰ 95% ~15h • Wk ▰▰▰▰▰▰ 98% (6d23h) +0% ▕ ❖ Claude 5h ▰▰▰▰▰▰ 100% (5h) • Wk ▰▱▱▱▱▱ 12% (3d) -31%
 ```
 
 ## 🎨 Themes
@@ -51,10 +55,10 @@ AGY Pulse measures the actual rendered display width (stripping ANSI codes and a
 
 ## ✨ Key Features
 
-- 🪙 **Context Window Tokens:** Real-time token consumption (`input + output`) and percentage of available session window.
+- 🪙 **Context Window Tokens:** Real-time token consumption (`input + output`) and percentage of available session window, dynamically color-coded by usage (`ok` / `mid` / `low`).
 - 🌌 **Unified GEMINI MODELS Pool:** Tracks the shared 5-hour and weekly quota across all models in the group (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Argon`, `Gemini 4 Hydrogen`, `Orchestrator (Neon)`, `Orchestrator (Carbon)`, `Orchestrator (Argon)`, `Gemini 3.8 Flash`).
-- ⏳ **5-Hour Rolling Quotas:** Remaining quota percentage and countdown to reset (`Xh Ym` / `Xm`) when active.
-- 📅 **Weekly Quota Tracking:** Long-term 7-day quota capacity and reset schedule (`Xd Yh`).
+- ⏳ **5-Hour Rolling Quotas & Burn-Rate ETA:** Remaining quota percentage, reset countdown (`Xh Ym` / `Xm`), and rolling depletion ETA (`~49m!` in warning/critical colors when burn rate outpaces the reset window).
+- 📅 **Weekly Quota & 7-Day Pace Tracking:** Long-term 7-day quota capacity, reset schedule (`Xd Yh`), and linear pace delta (`+15%` ahead / `-20%` behind schedule, color-coded).
 - 🌟 **Active Model Detection:** Automatically highlights the currently active pool with a star (`★`) and dynamically adapts the Gemini pool label and icon to match your active model (`Neon`, `Carbon`, `Argon 4`, `Hydrogen`, `Orch Neon`, `Orch Carbon`, `Orch Argon`, `Flash`, or `Gemini`).
 - 🎨 **Adaptive ANSI Color Coding:**
   - 🟢 **≥ 50%** remaining — Safe (Green)

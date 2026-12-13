@@ -208,45 +208,132 @@ def fmt_time(sec: int) -> str:
     return f"{d}d{rem_h}h" if rem_h > 0 else f"{d}d"
 
 
-def _bucket_snapshot(bucket: dict, now_dt: datetime) -> dict:
+SEVEN_DAYS_SEC = 7 * 86400
+FIVE_HOURS_SEC = 5 * 3600
+MAX_HISTORY_POINTS = 16
+
+
+def weekly_pace_delta(bucket: dict) -> float | None:
+    """Returns weekly pace delta in percentage points (+ahead / -behind 7-day linear pace)."""
+    if not bucket:
+        return None
+    rem = bucket.get("remaining_fraction")
+    reset_sec = bucket.get("reset_in_seconds")
+    if rem is None or not isinstance(reset_sec, (int, float)) or reset_sec <= 0:
+        return None
+    expected_rem = max(0.0, min(1.0, float(reset_sec) / SEVEN_DAYS_SEC))
+    return (float(rem) - expected_rem) * 100.0
+
+
+def _update_5h_history(raw_hist: list, bucket: dict, now_ts: int) -> tuple[list, dict]:
+    """Maintains a rolling 5h remaining-fraction history and estimates burn rate + ETA."""
+    cutoff = now_ts - FIVE_HOURS_SEC
+    hist = []
+    if isinstance(raw_hist, list):
+        for pt in raw_hist:
+            if not isinstance(pt, dict):
+                continue
+            t, f = pt.get("t"), pt.get("f")
+            if isinstance(t, (int, float)) and isinstance(f, (int, float)) and t >= cutoff and 0.0 <= f <= 1.0:
+                hist.append({"t": int(t), "f": float(f)})
+
+    rem = bucket.get("remaining_fraction") if bucket else None
+    if rem is None:
+        return hist[-MAX_HISTORY_POINTS:], {}
+
+    rem_f = float(rem)
+    if hist and (rem_f - hist[-1]["f"]) >= 0.15:
+        # Quota reset detected; start a fresh cycle curve.
+        hist = []
+
+    if not hist or abs(rem_f - hist[-1]["f"]) >= 0.005 or (now_ts - hist[-1]["t"]) >= 300:
+        hist.append({"t": now_ts, "f": round(rem_f, 4)})
+    hist = hist[-MAX_HISTORY_POINTS:]
+
+    burn: dict = {}
+    for ref in hist:
+        dt_sec = now_ts - ref["t"]
+        drop = ref["f"] - rem_f
+        if dt_sec >= 600 and drop >= 0.01:
+            rate_pct_h = (drop * 100.0) / (dt_sec / 3600.0)
+            if rate_pct_h > 0.01:
+                eta_sec = int(((rem_f * 100.0) / rate_pct_h) * 3600)
+                burn = {
+                    "burn_rate_pct_per_h": round(rate_pct_h, 2),
+                    "eta_depletion_sec": eta_sec,
+                }
+            break
+    return hist, burn
+
+
+def _bucket_snapshot(bucket: dict, now_dt: datetime, extra: dict | None = None) -> dict:
     rem = bucket.get("remaining_fraction")
     reset_sec = bucket.get("reset_in_seconds")
     reset_at_utc = None
     if isinstance(reset_sec, (int, float)) and reset_sec > 0:
         reset_at_utc = (now_dt + timedelta(seconds=int(reset_sec))).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {
+    snap = {
         "remaining_fraction": float(rem) if rem is not None else None,
         "reset_in_seconds": int(reset_sec) if isinstance(reset_sec, (int, float)) else 0,
         "reset_at_utc": reset_at_utc,
     }
+    if extra:
+        snap.update(extra)
+    return snap
 
 
-def persist_quota_cache(g_5h: dict, g_wk: dict, p_5h: dict, p_wk: dict) -> None:
-    """Atomically caches latest 5h/weekly quota telemetry for background tools."""
-    if os.environ.get("AGY_STATUSLINE_NO_CACHE") == "1":
-        return
+def persist_quota_cache(g_5h: dict, g_wk: dict, p_5h: dict, p_wk: dict) -> dict:
+    """Atomically caches latest 5h/weekly quota telemetry, pace & burn-rate for background tools."""
+    now_ts = int(time.time())
+    cache_dir = os.path.expanduser("~/.gemini")
+    cache_path = os.path.join(cache_dir, "agy_quota_cache.json")
+
+    prev_history: dict = {}
     try:
-        cache_dir = os.path.expanduser("~/.gemini")
-        os.makedirs(cache_dir, exist_ok=True)
-        cache_path = os.path.join(cache_dir, "agy_quota_cache.json")
-        now_dt = datetime.now(timezone.utc)
-        payload = {
-            "updated_at_utc": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "updated_epoch": int(time.time()),
-            "source": "statusline",
-            "buckets": {
-                "gemini-5h": _bucket_snapshot(g_5h, now_dt),
-                "gemini-weekly": _bucket_snapshot(g_wk, now_dt),
-                "3p-5h": _bucket_snapshot(p_5h, now_dt),
-                "3p-weekly": _bucket_snapshot(p_wk, now_dt),
-            },
-        }
-        tmp_path = f"{cache_path}.tmp.{os.getpid()}"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-        os.replace(tmp_path, cache_path)
+        with open(cache_path, encoding="utf-8") as fh:
+            prev_data = json.load(fh)
+        if isinstance(prev_data, dict) and isinstance(prev_data.get("history"), dict):
+            prev_history = prev_data["history"]
     except Exception:
         pass
+
+    g_hist, g_burn = _update_5h_history(prev_history.get("gemini-5h", []), g_5h, now_ts)
+    p_hist, p_burn = _update_5h_history(prev_history.get("3p-5h", []), p_5h, now_ts)
+
+    g_pace = weekly_pace_delta(g_wk)
+    p_pace = weekly_pace_delta(p_wk)
+
+    if os.environ.get("AGY_STATUSLINE_NO_CACHE") != "1":
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            now_dt = datetime.now(timezone.utc)
+            payload = {
+                "updated_at_utc": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "updated_epoch": now_ts,
+                "source": "statusline",
+                "buckets": {
+                    "gemini-5h": _bucket_snapshot(g_5h, now_dt, g_burn),
+                    "gemini-weekly": _bucket_snapshot(
+                        g_wk, now_dt, {"pace_delta_pct": round(g_pace, 1)} if g_pace is not None else None
+                    ),
+                    "3p-5h": _bucket_snapshot(p_5h, now_dt, p_burn),
+                    "3p-weekly": _bucket_snapshot(
+                        p_wk, now_dt, {"pace_delta_pct": round(p_pace, 1)} if p_pace is not None else None
+                    ),
+                },
+                "history": {
+                    "gemini-5h": g_hist,
+                    "3p-5h": p_hist,
+                },
+            }
+            tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            pass
+
+    return {"gemini-5h": g_burn, "3p-5h": p_burn}
 
 
 def main():
@@ -285,9 +372,10 @@ def main():
         used_pct = (tot_tokens / max_tokens * 100) if max_tokens else 0.0
     ctx_left = 100 - used_pct
 
+    tok_col = pct_color(ctx_left)
     tok_str = (
-        f"{th['tok']}{BOLD}{th['tok_icon']} {fmt_tokens(tot_tokens)}/{fmt_tokens(max_tokens)}{RST} "
-        f"{bar(ctx_left, 8)} {dim}{used_pct:.1f}% used{RST}"
+        f"{tok_col}{BOLD}{th['tok_icon']} {fmt_tokens(tot_tokens)}{RST}{dim}/{fmt_tokens(max_tokens)}{RST} "
+        f"{bar(ctx_left, 8)} {tok_col}{used_pct:.1f}% used{RST}"
     )
 
     # 2. Active model (Unified GEMINI MODELS pool: Neon, Carbon, Argon, Hydrogen,
@@ -355,7 +443,7 @@ def main():
                 elif "week" in kl and not p_wk:
                     p_wk = v
 
-    persist_quota_cache(g_5h, g_wk, p_5h, p_wk)
+    burn_map = persist_quota_cache(g_5h, g_wk, p_5h, p_wk)
 
     def render_bucket(
         name: str,
@@ -365,6 +453,8 @@ def main():
         bar_width: int = 6,
         show_timers: bool = True,
         icon_key: str = "",
+        show_pace: bool = True,
+        burn_5h: dict | None = None,
     ) -> str:
         icon = th["icons"].get(icon_key or name, "•")
         if active:
@@ -380,37 +470,66 @@ def main():
                     txt = f"{dim}{tag}{RST} {bar(p, bar_width)} {col}{p:.0f}%{RST}"
                 else:
                     txt = f"{dim}{tag}{RST} {col}{p:.0f}%{RST}"
+                reset_sec = b.get("reset_in_seconds") or 0
                 if show_timers:
-                    t_str = fmt_time(b.get("reset_in_seconds") or 0)
+                    t_str = fmt_time(reset_sec)
                     if t_str != "-":
                         txt += f" {dim}({t_str}){RST}"
+                if show_pace:
+                    if tag == "Wk":
+                        delta = weekly_pace_delta(b)
+                        if delta is not None:
+                            if delta >= 0.0:
+                                pcol, sign = th["ok"], "+"
+                            elif delta > -10.0:
+                                pcol, sign = th["mid"], ""
+                            else:
+                                pcol, sign = th["low"], ""
+                            txt += f" {pcol}{sign}{delta:.0f}%{RST}"
+                    elif tag == "5h" and burn_5h:
+                        eta_sec = burn_5h.get("eta_depletion_sec")
+                        if isinstance(eta_sec, int) and eta_sec > 0 and reset_sec > 0:
+                            if eta_sec < reset_sec * 0.6:
+                                ecol, bang = th["low"], "!"
+                            elif eta_sec < reset_sec:
+                                ecol, bang = th["mid"], "!"
+                            else:
+                                ecol, bang = th["ok"], ""
+                            txt += f" {ecol}~{fmt_time(eta_sec)}{bang}{RST}"
                 parts.append(txt)
         if not parts:
             return f"{label} {dim}--{RST}"
         return f"{label} " + f" {dim}•{RST} ".join(parts)
 
-    def buckets(bar_width: int, show_timers: bool):
+    def buckets(bar_width: int, show_timers: bool, show_pace: bool = False):
         return (
-            render_bucket(gemini_label, g_5h, g_wk, is_gemini_active, bar_width, show_timers, gemini_icon_key),
-            render_bucket("Claude", p_5h, p_wk, is_claude, bar_width, show_timers, "Claude"),
+            render_bucket(
+                gemini_label, g_5h, g_wk, is_gemini_active, bar_width, show_timers,
+                gemini_icon_key, show_pace, burn_map.get("gemini-5h"),
+            ),
+            render_bucket(
+                "Claude", p_5h, p_wk, is_claude, bar_width, show_timers,
+                "Claude", show_pace, burn_map.get("3p-5h"),
+            ),
         )
 
-    tok_med = f"{th['tok']}{th['tok_icon']} {fmt_tokens(tot_tokens)}/{fmt_tokens(max_tokens)}{RST} {dim}({used_pct:.0f}%){RST}"
-    tok_short = f"{th['tok']}{th['tok_icon']} {fmt_tokens(tot_tokens)}{RST}"
+    tok_med = f"{tok_col}{th['tok_icon']} {fmt_tokens(tot_tokens)}{RST}{dim}/{fmt_tokens(max_tokens)}{RST} {tok_col}({used_pct:.0f}%){RST}"
+    tok_short = f"{tok_col}{th['tok_icon']} {fmt_tokens(tot_tokens)}{RST}"
 
     def active_only(bar_width: int) -> str:
-        g, cl = buckets(bar_width, False)
+        g, cl = buckets(bar_width, False, False)
         active_part = cl if is_claude else g
         return f"{tok_short}{sep}{active_part}"
 
     # Pick the richest layout whose actual rendered width fits inside the terminal
     candidates = (
-        lambda: sep.join((tok_str, *buckets(6, True))),   # Full: token bar + 6-char bars + timers
-        lambda: sep.join((tok_med, *buckets(4, True))),   # Medium-full: compact tokens + 4-char bars + timers
-        lambda: sep.join((tok_med, *buckets(4, False))),  # Compact: all buckets + 4-char bars, no timers
-        lambda: sep.join((tok_med, *buckets(0, False))),  # Tight: all buckets, percentages only
-        lambda: active_only(4),                           # Narrow: active model + 4-char bars
-        lambda: active_only(0),                           # Ultra-narrow: active model, percentages only
+        lambda: sep.join((tok_str, *buckets(6, True, True))),    # Full: token bar + 6-char bars + timers + pace/ETA
+        lambda: sep.join((tok_med, *buckets(4, True, True))),    # Medium-full: compact tokens + 4-char bars + timers + pace/ETA
+        lambda: sep.join((tok_med, *buckets(4, True, False))),   # Medium: compact tokens + 4-char bars + timers
+        lambda: sep.join((tok_med, *buckets(4, False, False))),  # Compact: all buckets + 4-char bars, no timers
+        lambda: sep.join((tok_med, *buckets(0, False, False))),  # Tight: all buckets, percentages only
+        lambda: active_only(4),                                  # Narrow: active model + 4-char bars
+        lambda: active_only(0),                                  # Ultra-narrow: active model, percentages only
     )
 
     output = ""
