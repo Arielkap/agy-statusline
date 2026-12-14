@@ -19,7 +19,7 @@ Renders real-time session context token usage, 5-hour rolling quotas, and weekly
 ![AGY Pulse Adaptive Thresholds](docs/adaptive_colors.png)
 
 ```text
-◈ 60k/1.0M ▰▰▰▰▰▰▰▱ 5.7% used ▕ ◆ ☄ Argon 4 5h ▰▰▰▰▰▰ 95% ~15h • Wk ▰▰▰▰▰▰ 98% (6d23h) +0% ▕ ❖ Claude 5h ▰▰▰▰▰▰ 100% (5h) • Wk ▰▱▱▱▱▱ 12% (3d) -31%
+◈ 60k/1.0M ▰▰▰▰▰▰▰▱ 5.7% used ▕ ◆ ☄ Argon 4 5h ▰▰▰▰▰▰ 95% ~15h • Wk ▰▰▰▰▰▰ 98% (6d23h) Δ0% ▕ ❖ Claude 5h ▰▰▰▰▰▰ 100% (5h) • Wk ▰▱▱▱▱▱ 12% (3d) Δ-31%
 ```
 
 ## 🎨 Themes
