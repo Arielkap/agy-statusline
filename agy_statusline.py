@@ -481,13 +481,16 @@ def main():
                     if tag == "Wk":
                         delta = weekly_pace_delta(b)
                         if delta is not None:
-                            if delta >= 0.0:
-                                pcol, sign = th["ok"], "+"
-                            elif delta > -10.0:
-                                pcol, sign = th["mid"], ""
+                            rounded = int(round(delta))
+                            if rounded > 0:
+                                pcol, d_str = c(46), f"Δ+{rounded}%"
+                            elif rounded == 0:
+                                pcol, d_str = c(46), "Δ0%"
+                            elif rounded > -10:
+                                pcol, d_str = c(208), f"Δ{rounded}%"
                             else:
-                                pcol, sign = th["low"], ""
-                            txt += f" {pcol}{sign}{delta:.0f}%{RST}"
+                                pcol, d_str = c(196), f"Δ{rounded}%"
+                            txt += f" {pcol}{d_str}{RST}"
                     elif tag == "5h" and burn_5h:
                         eta_sec = burn_5h.get("eta_depletion_sec")
                         if isinstance(eta_sec, int) and eta_sec > 0 and reset_sec > 0:
