@@ -58,7 +58,7 @@ AGY Pulse measures the actual rendered display width (stripping ANSI codes and a
 - 🪙 **Context Window Tokens:** Real-time token consumption (`input + output`) and percentage of available session window, dynamically color-coded by usage (`ok` / `mid` / `low`).
 - 🌌 **Unified GEMINI MODELS Pool:** Tracks the shared 5-hour and weekly quota across all models in the group (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Argon`, `Gemini 4 Hydrogen`, `Orchestrator (Neon)`, `Orchestrator (Carbon)`, `Orchestrator (Argon)`, `Gemini 3.8 Flash`).
 - ⏳ **5-Hour Rolling Quotas & Burn-Rate ETA:** Remaining quota percentage, reset countdown (`Xh Ym` / `Xm`), and rolling depletion ETA (`~49m!` in warning/critical colors when burn rate outpaces the reset window).
-- 📅 **Weekly Quota & 7-Day Pace Tracking:** Long-term 7-day quota capacity, reset schedule (`Xd Yh`), and linear pace delta (`+15%` ahead / `-20%` behind schedule, color-coded).
+- 📅 **Weekly Quota & 7-Day Pace Tracking:** Long-term 7-day quota capacity, reset schedule (`Xd Yh`), and linear pace delta (`Δ+15%` ahead / `Δ0%` on pace / `Δ-20%` behind schedule, color-coded).
 - 🌟 **Active Model Detection:** Automatically highlights the currently active pool with a star (`★`) and dynamically adapts the Gemini pool label and icon to match your active model (`Neon`, `Carbon`, `Argon 4`, `Hydrogen`, `Orch Neon`, `Orch Carbon`, `Orch Argon`, `Flash`, or `Gemini`).
 - 🎨 **Adaptive ANSI Color Coding:**
   - 🟢 **≥ 50%** remaining — Safe (Green)
@@ -160,9 +160,10 @@ In `%USERPROFILE%\.gemini\antigravity-cli\settings.json` (ensure `%USERPROFILE%\
 
 ## 🧪 Testing
 
-You can test the statusline anytime by piping mock telemetry JSON into stdin:
+You can run the unit & adversarial test suite or pipe mock telemetry JSON into stdin:
 
 ```bash
+python3 -m unittest discover -s tests -v
 echo '{"terminal_width": 140, "model": {"id": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)"}, "context_window": {"total_input_tokens": 125000, "total_output_tokens": 25000, "context_window_size": 1048576, "used_percentage": 14.3}, "quota": {"gemini-5h": {"remaining_fraction": 0.9499, "reset_in_seconds": 0}, "gemini-weekly": {"remaining_fraction": 0.9825, "reset_in_seconds": 602580}, "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 18000}, "3p-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": 259200}}}' | python3 agy_statusline.py
 ```
 

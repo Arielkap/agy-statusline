@@ -14,14 +14,23 @@ Theme selection (first match wins):
   4. default: neon
 """
 
+from __future__ import annotations
+
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 if sys.platform == "win32":
     for _stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -83,13 +92,56 @@ def truncate_ansi(s: str, max_width: int) -> str:
     return "".join(out) + f"{RST}…"
 
 
+MAX_RESET_SEC = 10 * 365 * 86400
+MAX_SAFE_TOKENS = 1_000_000_000_000
+
+
+def is_finite_number(val) -> bool:
+    """Returns True for real finite int/float values safely representable as float."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return val.bit_length() <= 1000
+    return isinstance(val, float) and math.isfinite(val)
+
+
+def safe_fraction(val) -> float | None:
+    """Returns a finite quota fraction validated to [0.0, 1.0]."""
+    if not is_finite_number(val):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
+        return None
+    return 0.0 if f == 0.0 else f
+
+
+def safe_reset_sec(val) -> int:
+    """Returns non-negative integer reset seconds bounded to MAX_RESET_SEC."""
+    if not is_finite_number(val) or val <= 0:
+        return 0
+    if val > MAX_RESET_SEC:
+        return MAX_RESET_SEC
+    return int(val)
+
+
+def safe_token_count(val, default: int = 0) -> int:
+    """Returns a bounded non-negative integer token count."""
+    if not is_finite_number(val) or val < 0:
+        return default
+    if val > MAX_SAFE_TOKENS:
+        return MAX_SAFE_TOKENS
+    return int(val)
+
+
 def detect_width(data: dict) -> int:
     tw = data.get("terminal_width")
-    if isinstance(tw, (int, float)) and tw > 0:
-        return int(tw)
+    if is_finite_number(tw) and int(tw) > 0:
+        return min(10000, int(tw))
     env_cols = os.environ.get("COLUMNS", "")
-    if env_cols.isdigit() and int(env_cols) > 0:
-        return int(env_cols)
+    if env_cols.isascii() and env_cols.isdigit() and len(env_cols) <= 10:
+        parsed = int(env_cols)
+        if parsed > 0:
+            return min(10000, parsed)
     cols = shutil.get_terminal_size(fallback=(0, 0)).columns
     if cols > 0:
         return cols
@@ -193,7 +245,8 @@ def fmt_tokens(n: int) -> str:
     return str(n)
 
 
-def fmt_time(sec: int) -> str:
+def fmt_time(sec: int | float) -> str:
+    sec = safe_reset_sec(sec)
     if sec <= 0:
         return "-"
     m = sec // 60
@@ -215,14 +268,15 @@ MAX_HISTORY_POINTS = 16
 
 def weekly_pace_delta(bucket: dict) -> float | None:
     """Returns weekly pace delta in percentage points (+ahead / -behind 7-day linear pace)."""
-    if not bucket:
+    if not isinstance(bucket, dict):
         return None
-    rem = bucket.get("remaining_fraction")
-    reset_sec = bucket.get("reset_in_seconds")
-    if rem is None or not isinstance(reset_sec, (int, float)) or reset_sec <= 0:
+    rem = safe_fraction(bucket.get("remaining_fraction"))
+    reset_sec = safe_reset_sec(bucket.get("reset_in_seconds"))
+    if rem is None or reset_sec <= 0:
         return None
     expected_rem = max(0.0, min(1.0, float(reset_sec) / SEVEN_DAYS_SEC))
-    return (float(rem) - expected_rem) * 100.0
+    delta = (rem - expected_rem) * 100.0
+    return delta if math.isfinite(delta) else None
 
 
 def _update_5h_history(raw_hist: list, bucket: dict, now_ts: int) -> tuple[list, dict]:
@@ -234,14 +288,13 @@ def _update_5h_history(raw_hist: list, bucket: dict, now_ts: int) -> tuple[list,
             if not isinstance(pt, dict):
                 continue
             t, f = pt.get("t"), pt.get("f")
-            if isinstance(t, (int, float)) and isinstance(f, (int, float)) and t >= cutoff and 0.0 <= f <= 1.0:
+            if is_finite_number(t) and is_finite_number(f) and cutoff <= t <= now_ts and 0.0 <= f <= 1.0:
                 hist.append({"t": int(t), "f": float(f)})
 
-    rem = bucket.get("remaining_fraction") if bucket else None
-    if rem is None:
+    rem_f = safe_fraction(bucket.get("remaining_fraction") if isinstance(bucket, dict) else None)
+    if rem_f is None:
         return hist[-MAX_HISTORY_POINTS:], {}
 
-    rem_f = float(rem)
     if hist and (rem_f - hist[-1]["f"]) >= 0.15:
         # Quota reset detected; start a fresh cycle curve.
         hist = []
@@ -258,25 +311,29 @@ def _update_5h_history(raw_hist: list, bucket: dict, now_ts: int) -> tuple[list,
         drop = ref["f"] - rem_f
         if dt_sec >= 600 and drop >= 0.01:
             rate_pct_h = (drop * 100.0) / (dt_sec / 3600.0)
-            if rate_pct_h > 0.01:
-                eta_sec = int(((rem_f * 100.0) / rate_pct_h) * 3600)
-                burn = {
-                    "burn_rate_pct_per_h": round(rate_pct_h, 2),
-                    "eta_depletion_sec": eta_sec,
-                }
+            if math.isfinite(rate_pct_h) and rate_pct_h > 0.01:
+                eta_raw = ((rem_f * 100.0) / rate_pct_h) * 3600
+                if math.isfinite(eta_raw) and 0 < eta_raw <= MAX_RESET_SEC:
+                    burn = {
+                        "burn_rate_pct_per_h": round(rate_pct_h, 2),
+                        "eta_depletion_sec": int(eta_raw),
+                    }
             break
     return hist, burn
 
 
 def _bucket_snapshot(bucket: dict, now_dt: datetime, extra: dict | None = None) -> dict:
-    rem = bucket.get("remaining_fraction")
-    reset_sec = bucket.get("reset_in_seconds")
+    rem = safe_fraction(bucket.get("remaining_fraction") if isinstance(bucket, dict) else None)
+    safe_reset = safe_reset_sec(bucket.get("reset_in_seconds") if isinstance(bucket, dict) else None)
     reset_at_utc = None
-    if isinstance(reset_sec, (int, float)) and reset_sec > 0:
-        reset_at_utc = (now_dt + timedelta(seconds=int(reset_sec))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if safe_reset > 0:
+        try:
+            reset_at_utc = (now_dt + timedelta(seconds=safe_reset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except OverflowError:
+            reset_at_utc = None
     snap = {
-        "remaining_fraction": float(rem) if rem is not None else None,
-        "reset_in_seconds": int(reset_sec) if isinstance(reset_sec, (int, float)) else 0,
+        "remaining_fraction": rem,
+        "reset_in_seconds": safe_reset,
         "reset_at_utc": reset_at_utc,
     }
     if extra:
@@ -286,56 +343,81 @@ def _bucket_snapshot(bucket: dict, now_dt: datetime, extra: dict | None = None) 
 
 def persist_quota_cache(g_5h: dict, g_wk: dict, p_5h: dict, p_wk: dict) -> dict:
     """Atomically caches latest 5h/weekly quota telemetry, pace & burn-rate for background tools."""
-    now_ts = int(time.time())
+    if os.environ.get("AGY_STATUSLINE_NO_CACHE") == "1":
+        return {"gemini-5h": {}, "3p-5h": {}}
+
     cache_dir = os.path.expanduser("~/.gemini")
     cache_path = os.path.join(cache_dir, "agy_quota_cache.json")
+    lock_path = f"{cache_path}.lock"
 
-    prev_history: dict = {}
-    try:
-        with open(cache_path, encoding="utf-8") as fh:
-            prev_data = json.load(fh)
-        if isinstance(prev_data, dict) and isinstance(prev_data.get("history"), dict):
-            prev_history = prev_data["history"]
-    except Exception:
-        pass
-
-    g_hist, g_burn = _update_5h_history(prev_history.get("gemini-5h", []), g_5h, now_ts)
-    p_hist, p_burn = _update_5h_history(prev_history.get("3p-5h", []), p_5h, now_ts)
-
-    g_pace = weekly_pace_delta(g_wk)
-    p_pace = weekly_pace_delta(p_wk)
-
-    if os.environ.get("AGY_STATUSLINE_NO_CACHE") != "1":
+    def _read_prev_history() -> dict:
         try:
-            os.makedirs(cache_dir, exist_ok=True)
-            now_dt = datetime.now(timezone.utc)
-            payload = {
-                "updated_at_utc": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "updated_epoch": now_ts,
-                "source": "statusline",
-                "buckets": {
-                    "gemini-5h": _bucket_snapshot(g_5h, now_dt, g_burn),
-                    "gemini-weekly": _bucket_snapshot(
-                        g_wk, now_dt, {"pace_delta_pct": round(g_pace, 1)} if g_pace is not None else None
-                    ),
-                    "3p-5h": _bucket_snapshot(p_5h, now_dt, p_burn),
-                    "3p-weekly": _bucket_snapshot(
-                        p_wk, now_dt, {"pace_delta_pct": round(p_pace, 1)} if p_pace is not None else None
-                    ),
-                },
-                "history": {
-                    "gemini-5h": g_hist,
-                    "3p-5h": p_hist,
-                },
-            }
-            tmp_path = f"{cache_path}.tmp.{os.getpid()}"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2)
-            os.replace(tmp_path, cache_path)
-        except Exception:
+            with open(cache_path, encoding="utf-8") as fh:
+                prev_data = json.load(fh)
+            if isinstance(prev_data, dict) and isinstance(prev_data.get("history"), dict):
+                return prev_data["history"]
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
             pass
+        return {}
 
-    return {"gemini-5h": g_burn, "3p-5h": p_burn}
+    lock_fh = None
+    tmp_path = None
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        if fcntl is not None:
+            lock_fh = open(lock_path, "a+", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        now_ts = int(time.time())
+        prev_history = _read_prev_history()
+        g_hist, g_burn = _update_5h_history(prev_history.get("gemini-5h", []), g_5h, now_ts)
+        p_hist, p_burn = _update_5h_history(prev_history.get("3p-5h", []), p_5h, now_ts)
+        g_pace = weekly_pace_delta(g_wk)
+        p_pace = weekly_pace_delta(p_wk)
+
+        now_dt = datetime.now(timezone.utc)
+        payload = {
+            "updated_at_utc": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "updated_epoch": now_ts,
+            "source": "statusline",
+            "buckets": {
+                "gemini-5h": _bucket_snapshot(g_5h, now_dt, g_burn),
+                "gemini-weekly": _bucket_snapshot(
+                    g_wk, now_dt, {"pace_delta_pct": round(g_pace, 1)} if g_pace is not None else None
+                ),
+                "3p-5h": _bucket_snapshot(p_5h, now_dt, p_burn),
+                "3p-weekly": _bucket_snapshot(
+                    p_wk, now_dt, {"pace_delta_pct": round(p_pace, 1)} if p_pace is not None else None
+                ),
+            },
+            "history": {
+                "gemini-5h": g_hist,
+                "3p-5h": p_hist,
+            },
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cache_dir, prefix="agy_quota_cache.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+        return {"gemini-5h": g_burn, "3p-5h": p_burn}
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        if tmp_path is not None:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+        return {"gemini-5h": {}, "3p-5h": {}}
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
 
 
 def main():
@@ -347,18 +429,19 @@ def main():
 
     def bar(pct: float, width: int = 6) -> str:
         full, empty = th["bar"]
-        filled = max(0, min(width, round(pct / 100 * width)))
-        col = pct_color(pct)
+        safe_pct = pct if math.isfinite(pct) else 0.0
+        filled = max(0, min(width, round(safe_pct / 100 * width)))
+        col = pct_color(safe_pct)
         return f"{col}{full * filled}{dim}{empty * (width - filled)}{RST}"
 
+    fallback_line = f"{th['tok']}{th['tok_icon']} Tokens: -- {dim}{th['sep']}{RST} 5h: -- {dim}{th['sep']}{RST} Wk: --{RST}"
     try:
         raw_input = sys.stdin.read(65536).strip()
-        if not raw_input:
-            print(f"{th['tok']}{th['tok_icon']} Tokens: -- {dim}{th['sep']}{RST} 5h: -- {dim}{th['sep']}{RST} Wk: --{RST}")
-            return
-        data = json.loads(raw_input)
+        data = json.loads(raw_input) if raw_input else None
     except Exception:
-        print(f"{th['tok']}{th['tok_icon']} Tokens: -- {dim}{th['sep']}{RST} 5h: -- {dim}{th['sep']}{RST} Wk: --{RST}")
+        data = None
+    if not isinstance(data, dict):
+        print(fallback_line)
         return
 
     sep = f" {frame}{th['sep']}{RST} "
@@ -366,13 +449,21 @@ def main():
     budget = max(20, term_width - 2)
 
     # 1. Context tokens
-    cw = data.get("context_window") or {}
-    tot_tokens = cw.get("total_input_tokens", 0) + cw.get("total_output_tokens", 0)
-    max_tokens = cw.get("context_window_size", 1048576)
-    used_pct = cw.get("used_percentage")
-    if used_pct is None:
-        used_pct = (tot_tokens / max_tokens * 100) if max_tokens else 0.0
-    ctx_left = 100 - used_pct
+    raw_cw = data.get("context_window")
+    cw = raw_cw if isinstance(raw_cw, dict) else {}
+    tot_tokens = safe_token_count(cw.get("total_input_tokens", 0)) + safe_token_count(
+        cw.get("total_output_tokens", 0)
+    )
+    raw_max = cw.get("context_window_size", 1048576)
+    max_tokens = safe_token_count(raw_max, 1048576) or 1048576
+    raw_used_pct = cw.get("used_percentage")
+    if is_finite_number(raw_used_pct) and 0.0 <= float(raw_used_pct) <= 100.0:
+        used_pct = float(raw_used_pct)
+    else:
+        used_pct = min(100.0, max(0.0, (tot_tokens / max_tokens * 100.0) if max_tokens else 0.0))
+    if used_pct == 0.0:
+        used_pct = 0.0
+    ctx_left = 100.0 - used_pct
 
     tok_col = pct_color(ctx_left)
     tok_str = (
@@ -382,7 +473,8 @@ def main():
 
     # 2. Active model (Unified GEMINI MODELS pool: Neon, Carbon, Argon, Hydrogen,
     #    Orchestrator (Neon/Carbon/Argon), Gemini 3.8 Flash)
-    model_info = data.get("model") or {}
+    raw_model = data.get("model")
+    model_info = raw_model if isinstance(raw_model, dict) else {}
     model_id = str(model_info.get("id") or "").strip().lower()
     model_name = " ".join(str(model_info.get(k) or "") for k in ("id", "display_name")).lower()
 
@@ -417,7 +509,8 @@ def main():
         gemini_label, gemini_icon_key = "Gemini", "Gemini"
 
     # 3. Quotas (Unified GEMINI MODELS pool + Claude/3P pool)
-    quota = data.get("quota") or {}
+    raw_quota = data.get("quota")
+    quota = raw_quota if isinstance(raw_quota, dict) else {}
     g_5h = quota.get("gemini-5h") or quota.get("gemini-argon-5h") or quota.get("argon-5h") or {}
     g_wk = (
         quota.get("gemini-weekly")
@@ -465,14 +558,15 @@ def main():
             label = f"{th['label']}{icon} {name}{RST}"
         parts = []
         for tag, b in (("5h", b_5h), ("Wk", b_wk)):
-            if b and b.get("remaining_fraction") is not None:
-                p = b["remaining_fraction"] * 100
+            rem_frac = safe_fraction(b.get("remaining_fraction") if isinstance(b, dict) else None)
+            if rem_frac is not None:
+                p = rem_frac * 100
                 col = pct_color(p)
                 if bar_width > 0:
                     txt = f"{dim}{tag}{RST} {bar(p, bar_width)} {col}{p:.0f}%{RST}"
                 else:
                     txt = f"{dim}{tag}{RST} {col}{p:.0f}%{RST}"
-                reset_sec = b.get("reset_in_seconds") or 0
+                reset_sec = safe_reset_sec(b.get("reset_in_seconds") if isinstance(b, dict) else None)
                 if show_timers:
                     t_str = fmt_time(reset_sec)
                     if t_str != "-":
@@ -480,16 +574,10 @@ def main():
                 if show_pace:
                     if tag == "Wk":
                         delta = weekly_pace_delta(b)
-                        if delta is not None:
+                        if delta is not None and math.isfinite(delta):
                             rounded = int(round(delta))
-                            if rounded > 0:
-                                pcol, d_str = c(46), f"Δ+{rounded}%"
-                            elif rounded == 0:
-                                pcol, d_str = c(46), "Δ0%"
-                            elif rounded > -10:
-                                pcol, d_str = c(208), f"Δ{rounded}%"
-                            else:
-                                pcol, d_str = c(196), f"Δ{rounded}%"
+                            d_str = f"Δ+{rounded}%" if rounded > 0 else f"Δ{rounded}%"
+                            pcol = c(46) if rounded >= 0 else (c(208) if rounded > -10 else c(196))
                             txt += f" {pcol}{d_str}{RST}"
                     elif tag == "5h" and burn_5h:
                         eta_sec = burn_5h.get("eta_depletion_sec")
