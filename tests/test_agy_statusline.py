@@ -314,6 +314,23 @@ class CliAdversarialTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"Crashed on {nested_bad}: {proc.stderr}")
             self.assertTrue(strip_ansi(proc.stdout).strip())
 
+    def test_helium_model_detection_and_themes(self):
+        payload = self._base_payload(0.5)
+        payload["model"] = {"id": "gemini-helium-high", "display_name": "Gemini Helium (High)"}
+        payload["quota"] = {
+            "helium-5h": {"remaining_fraction": 0.88, "reset_in_seconds": 3600},
+            "helium-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": agy_statusline.SEVEN_DAYS_SEC // 2},
+            "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 18000},
+            "3p-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": agy_statusline.SEVEN_DAYS_SEC // 2},
+        }
+        for theme_name, theme_cfg in agy_statusline.THEMES.items():
+            proc = run_cli(json.dumps(payload), theme=theme_name)
+            self.assertEqual(proc.returncode, 0, f"Theme {theme_name} failed: {proc.stderr}")
+            plain = strip_ansi(proc.stdout)
+            expected_icon = theme_cfg["icons"]["Helium"]
+            self.assertIn(f"{expected_icon} Helium", plain)
+            self.assertIn("88%", plain)
+
 
 if __name__ == "__main__":
     unittest.main()
